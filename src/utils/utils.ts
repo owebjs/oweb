@@ -7,10 +7,10 @@ export const mergePaths = (...paths: string[]) =>
         .filter((path) => path !== '')
         .join('/');
 
-const regBackets = /\[([^}]*)\]/g;
+// Stop at the first `]` so `[a]-[b]` is two params.
+const regBackets = /\[([^\]]*)\]/g;
 
-const transformBrackets = (value: string) =>
-    regBackets.test(value) ? value.replace(regBackets, (_, s) => `:${s}`) : value;
+const transformBrackets = (value: string) => value.replace(regBackets, (_, s) => `:${s}`);
 
 export const convertParamSyntax = (path: string) => {
     const subpaths = [];
@@ -32,14 +32,21 @@ export const formatSSE = (chunk: any) => {
             chunk = String(chunk);
         }
     }
-    return `data: ${chunk}\n\n`;
+    // One `data:` line per line of the payload, so a value containing "\n\n" or "\nevent:"
+    // cannot end the event early or inject new ones.
+    return (
+        String(chunk)
+            .split(/\r\n|\r|\n/)
+            .map((line) => `data: ${line}\n`)
+            .join('') + '\n'
+    );
 };
 
 export const buildRoutePath = (parsedFile: ParsedPath) => {
     const directory = parsedFile.dir === parsedFile.root ? '' : parsedFile.dir;
-    const name = parsedFile.name.startsWith('index')
-        ? parsedFile.name.replace('index', '')
-        : `/${parsedFile.name}`;
+    // Only `index` and `index.<method>` are index routes (`indexer.ts` is `/indexer`).
+    const isIndex = parsedFile.name === 'index' || parsedFile.name.startsWith('index.');
+    const name = isIndex ? parsedFile.name.slice('index'.length) : `/${parsedFile.name}`;
 
     return directory + name;
 };
@@ -59,26 +66,23 @@ export const buildRouteURL = (path: string) => {
 
     let method = 'get';
 
-    const paramURL = convertParamSyntax(normalizedPath);
+    // Take every `[param=matcher]` out of the path, anywhere in a segment
+    // (`[a=integer]-[b=integer]`). The matcher name is everything up to the closing bracket.
+    const matchers: { paramName: string; matcherName: string }[] = [];
+    const pathWithoutMatchers = normalizedPath.replace(
+        /\[([^\]=]+)=([^\]]+)\]/g,
+        (_, paramName: string, matcherName: string) => {
+            // A catch-all `[...rest]` becomes `*`, and Fastify exposes its value as params['*'].
+            matchers.push({
+                paramName: paramName.startsWith('...') ? '*' : paramName,
+                matcherName,
+            });
+            return `[${paramName}]`;
+        },
+    );
+
+    const paramURL = convertParamSyntax(pathWithoutMatchers);
     let url = convertCatchallSyntax(paramURL);
-
-    const matcherSplit = url.split('/');
-    const matcherFilter = matcherSplit.filter((x) => x.startsWith(':'));
-
-    const matchers = matcherFilter
-        .map((x) => {
-            const split = x.split('=');
-            return {
-                paramName: split[0].slice(1),
-                matcherName: split[1],
-            };
-        })
-        .filter((x) => x.matcherName);
-
-    // get rid of matchers from url
-    for (const matcher of matchers) {
-        url = url.replace(`:${matcher.paramName}=${matcher.matcherName}`, `:${matcher.paramName}`);
-    }
 
     for (const m of ['.DELETE', '.POST', '.PATCH', '.GET', '.PUT']) {
         if (path.endsWith(m) || path.endsWith(m.toLowerCase())) {

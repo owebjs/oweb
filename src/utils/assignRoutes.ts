@@ -3,10 +3,10 @@ import type { OutgoingHttpHeaders } from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildRoutePath, buildRouteURL } from './utils';
-import { walk, type WalkResult } from './walk';
+import { isHookFile, walk, type WalkResult } from './walk';
 import { Oweb, Route } from '../index';
 import { HMROperations } from './watcher';
-import { error, success, warn } from './logger';
+import { error, logRouteError, success, warn } from './logger';
 import { match } from 'path-to-regexp';
 import generateFunctionFromTypescript from './generateFunctionFromTypescript';
 import { existsSync, readdirSync, statSync } from 'node:fs';
@@ -222,6 +222,24 @@ export function setRouteHMRWatcher(oweb: Oweb, watcher: FSWatcher) {
 function createWebSocketProxy(oweb: Oweb, url: string) {
     const getHandler = () => getRuntimeState(oweb).websocketRoutes[url];
 
+    // A handler that throws or rejects ends the socket (1011) instead of becoming an unhandled
+    // rejection. After 'close' the socket is gone, so only log there.
+    const safe = (name: string, ws: WebSocketAdapter | null, fn: () => unknown) => {
+        const fail = (err: any) => {
+            error(`${url} ${name}: ${err?.message ?? err}`, 'WS');
+            if (!ws) return;
+            try {
+                ws.end(1011);
+            } catch {}
+        };
+
+        try {
+            Promise.resolve(fn()).catch(fail);
+        } catch (err) {
+            fail(err);
+        }
+    };
+
     return {
         compression: getHandler()?._options.compression,
         maxPayloadLength: getHandler()?._options.maxPayloadLength,
@@ -230,27 +248,27 @@ function createWebSocketProxy(oweb: Oweb, url: string) {
 
         open: (ws: WebSocketAdapter, req: any) => {
             const handler = getHandler();
-            if (handler?.open) handler.open(ws, req);
+            if (handler?.open) safe('open', ws, () => handler.open(ws, req));
         },
         message: (ws: WebSocketAdapter, message: ArrayBuffer, isBinary: boolean) => {
             const handler = getHandler();
-            if (handler?.message) handler.message(ws, message, isBinary);
+            if (handler?.message) safe('message', ws, () => handler.message(ws, message, isBinary));
         },
         drain: (ws: WebSocketAdapter) => {
             const handler = getHandler();
-            if (handler?.drain) handler.drain(ws);
+            if (handler?.drain) safe('drain', ws, () => handler.drain(ws));
         },
         close: (ws: WebSocketAdapter, code: number, message: ArrayBuffer) => {
             const handler = getHandler();
-            if (handler?.close) handler.close(ws, code, message);
+            if (handler?.close) safe('close', null, () => handler.close(ws, code, message));
         },
         ping: (ws: WebSocketAdapter, message: ArrayBuffer) => {
             const handler = getHandler();
-            if (handler?.ping) handler.ping(ws, message);
+            if (handler?.ping) safe('ping', ws, () => handler.ping(ws, message));
         },
         pong: (ws: WebSocketAdapter, message: ArrayBuffer) => {
             const handler = getHandler();
-            if (handler?.pong) handler.pong(ws, message);
+            if (handler?.pong) safe('pong', ws, () => handler.pong(ws, message));
         },
     };
 }
@@ -398,7 +416,8 @@ export const applyRouteHMR = async (
         return;
     }
 
-    if (path.endsWith('hooks.js') || path.endsWith('hooks.ts')) {
+    // `path` is the changed file; isHookFile looks at its base name.
+    if (isHookFile(path)) {
         warn(
             `Hot Module Replacement is not supported for hooks. Restart the server for changes to take effect.`,
             'HMR',
@@ -564,12 +583,195 @@ export const generateRoutes = async (
     return routes;
 };
 
-function inner(oweb: Oweb, route: GeneratedRoute) {
-    if (!route.fn) {
-        return;
+/**
+ * True for values streamed as SSE: generators and other (async) iterables. Arrays, strings,
+ * Buffers and typed arrays, Maps, Sets and Node streams are iterable too, but they are regular
+ * response bodies.
+ */
+function isStreamable(value: any): boolean {
+    if (!value || typeof value !== 'object') return false;
+    if (Array.isArray(value) || ArrayBuffer.isView(value)) return false;
+    if (value instanceof Map || value instanceof Set) return false;
+    if (typeof value.pipe === 'function') return false;
+    return (
+        typeof value[Symbol.asyncIterator] === 'function' ||
+        typeof value[Symbol.iterator] === 'function'
+    );
+}
+
+// `reply.sent` is not enough to know whether a reply started: it stays false while async onSend
+// hooks run after a send.
+const replyStarted = new WeakMap<FastifyReply, { started: boolean }>();
+
+/**
+ * True once `res.send` was called for this reply (or it was sent or hijacked). Installs a send
+ * wrapper the first time it sees a reply and never removes it, so wrappers a hook adds on top
+ * keep working.
+ */
+function hasReplied(res: FastifyReply): boolean {
+    let state = replyStarted.get(res);
+    if (!state) {
+        const tracked = { started: false };
+        state = tracked;
+        replyStarted.set(res, tracked);
+        const originalSend = res.send;
+        (res as any).send = function (this: FastifyReply, ...args: any[]) {
+            tracked.started = true;
+            return (originalSend as any).apply(this, args);
+        };
+    }
+    return state.started || res.sent || !!res.raw.headersSent;
+}
+
+function trackReply(res: FastifyReply) {
+    hasReplied(res);
+    return { replied: () => hasReplied(res) };
+}
+
+/** Wraps a thrown non-Error, keeping a `statusCode`/`status` it carries. */
+function toError(err: unknown): Error {
+    if (err instanceof Error) return err;
+    const source = err as { message?: unknown; statusCode?: unknown; status?: unknown } | null;
+    let message = '';
+    if (typeof source?.message === 'string') message = source.message;
+    else if (typeof err !== 'object' || err === null) message = String(err);
+    const wrapped = new Error(message);
+    const code = source?.statusCode ?? source?.status;
+    if (code !== undefined) (wrapped as Error & { statusCode?: unknown }).statusCode = code;
+    return wrapped;
+}
+
+/** Last-resort reply that never throws. */
+function sendFallback500(res: FastifyReply) {
+    try {
+        if (!res.sent && !res.raw.headersSent) {
+            res.status(500).send({ statusCode: 500, error: 'Internal Server Error' });
+        }
+    } catch {}
+}
+
+/**
+ * Sends an error through the route's `handleError` (if any) or the internal error handler.
+ * Both are awaited. If the route's handler fails, the internal handler gets that error; if a
+ * handler fails without replying, the answer is a plain 500. A handler that returns without
+ * replying may still reply later (from a callback), so it is left alone.
+ * Never rejects.
+ */
+async function replyWithError(
+    oweb: Oweb,
+    req: FastifyRequest,
+    res: FastifyReply,
+    err: unknown,
+    routeErrorHandler?: (req: FastifyRequest, res: FastifyReply, err: Error) => unknown,
+) {
+    const normalizedError = toError(err);
+    const tracker = trackReply(res);
+    let failed = false;
+
+    try {
+        if (routeErrorHandler) {
+            await routeErrorHandler(req, res, normalizedError);
+        } else {
+            await oweb._options.OWEB_INTERNAL_ERROR_HANDLER(req, res, normalizedError);
+        }
+    } catch (handlerError) {
+        failed = true;
+        try {
+            logRouteError(req, handlerError, 'Error handler failed');
+            if (routeErrorHandler && !tracker.replied()) {
+                await oweb._options.OWEB_INTERNAL_ERROR_HANDLER(req, res, toError(handlerError));
+                failed = false;
+            }
+        } catch (internalError) {
+            failed = true;
+            logRouteError(req, internalError, 'Error handler failed');
+        }
     }
 
-    const routeFunc = new route.fn();
+    if (failed && !tracker.replied()) sendFallback500(res);
+}
+
+/**
+ * Runs hooks in order. A hook may call `done()`, `done(err)`, throw, reject, or reply
+ * (`res.send`). The promise returned by an async hook is awaited, so a rejection reaches the
+ * error handler instead of becoming an unhandled rejection.
+ * Resolves `true` when the route should run, `false` when a hook replied.
+ */
+export async function runHookChain(
+    hooks: any[],
+    req: FastifyRequest,
+    res: FastifyReply,
+): Promise<boolean> {
+    if (!hooks.length) return true;
+
+    // A hook that replies must stop the chain even while async onSend hooks are still running.
+    const tracker = trackReply(res);
+    const replied = tracker.replied;
+
+    try {
+        for (const hookFun of hooks) {
+            if (replied()) return false;
+
+            const hookInstance = typeof hookFun === 'function' ? new (hookFun as any)() : hookFun;
+
+            await new Promise<void>((resolve, reject) => {
+                let settled = false;
+                const done = (doneErr?: unknown) => {
+                    if (settled) {
+                        // An error after the hook already finished still deserves a log line.
+                        if (doneErr) logRouteError(req, doneErr, 'Hook failed after done()');
+                        return;
+                    }
+                    settled = true;
+                    if (doneErr) reject(doneErr);
+                    else resolve();
+                };
+
+                let result: unknown;
+                try {
+                    result = hookInstance.handle(req, res, done);
+                } catch (err) {
+                    done(err ?? new Error('Hook threw a falsy value'));
+                    return;
+                }
+
+                if (result && typeof (result as any).then === 'function') {
+                    (result as Promise<unknown>).then(
+                        () => {
+                            // An async hook that replied without calling done() ends the chain.
+                            if (replied()) done();
+                        },
+                        (err) => done(err ?? new Error('Hook rejected with a falsy value')),
+                    );
+                } else if (replied()) {
+                    // A sync hook that replied without calling done().
+                    done();
+                }
+            });
+        }
+
+        return !replied();
+    } catch (err) {
+        // A hook that already replied and then failed: the client has its answer, so only log.
+        if (replied()) {
+            logRouteError(req, err, 'Hook failed after replying');
+            return false;
+        }
+        throw err;
+    }
+}
+
+function inner(oweb: Oweb, route: GeneratedRoute, routeInstance?: Route) {
+    if (!route.fn) {
+        warn(
+            `Route file ${route.fileInfo.filePath} has no default export; it is not served.`,
+            'Routes',
+        );
+        return undefined;
+    }
+
+    // Reuse the instance whose options were registered with Fastify.
+    const routeFunc = routeInstance ?? new route.fn();
     const matchers = route.matchers;
     const hooks = route.fileInfo.hooks;
 
@@ -577,35 +779,46 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
     const hasMatchers = matchers.length > 0;
     const isParametric = route.url.includes(':') || route.url.includes('*');
 
-    const handleIsAsync = routeFunc.handle.constructor.name === 'AsyncFunction';
     const hasRouteErrorHandler = typeof routeFunc?.handleError === 'function';
+    const handleIsAsync = routeFunc.handle?.constructor?.name === 'AsyncFunction';
 
     const hmrEnabled = !!oweb._internalKV.get('hmr');
     const state = getRuntimeState(oweb);
 
-    const checkMatchers = (req: FastifyRequest) => {
-        if (!hasMatchers) return true;
-
+    // An unknown matcher name is a startup error, not a silent pass.
+    if (!hmrEnabled) {
         for (const matcher of matchers) {
-            const param = req.params[matcher.paramName];
-            const fun = state.matcherOverrides[matcher.matcherName];
-            if (fun) {
-                return fun(param);
+            if (typeof state.matcherOverrides[matcher.matcherName] !== 'function') {
+                throw new Error(
+                    `Route ${route.fileInfo.filePath} uses matcher "${matcher.matcherName}", which is not in the matchers directory.`,
+                );
             }
+        }
+    }
+
+    /**
+     * Every matcher must return a truthy value. Async matchers are awaited.
+     */
+    const checkMatchers = async (req: FastifyRequest) => {
+        for (const matcher of matchers) {
+            const fun = state.matcherOverrides[matcher.matcherName];
+            if (typeof fun !== 'function') return false;
+            const param = (req.params as Record<string, unknown>)?.[matcher.paramName];
+            if (!(await fun(param))) return false;
         }
 
         return true;
     };
 
-    const handleError = (req: FastifyRequest, res: FastifyReply, err: unknown) => {
-        const normalizedError = err instanceof Error ? err : new Error(String(err));
-
-        if (hasRouteErrorHandler) {
-            routeFunc.handleError!(req, res, normalizedError);
-        } else {
-            oweb._options.OWEB_INTERNAL_ERROR_HANDLER(req, res, normalizedError);
-        }
-    };
+    /** Never rejects: error handlers are awaited, with a last-resort 500. */
+    const handleError = (req: FastifyRequest, res: FastifyReply, err: unknown) =>
+        replyWithError(
+            oweb,
+            req,
+            res,
+            err,
+            hasRouteErrorHandler ? routeFunc.handleError!.bind(routeFunc) : undefined,
+        );
 
     const ensureRequestSignal = (req: FastifyRequest, res: FastifyReply) => {
         const request = req as RequestWithCancellation;
@@ -679,7 +892,9 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
             if (iteratorReturnCalled || typeof iterator.return !== 'function') return;
 
             iteratorReturnCalled = true;
-            Promise.resolve(iterator.return()).catch(() => {});
+            Promise.resolve()
+                .then(() => iterator.return())
+                .catch(() => {});
         };
 
         const onAborted = () => {
@@ -697,9 +912,11 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
             signal.removeEventListener('abort', onAborted);
         };
 
+        // After hijack() Fastify reports reply.sent === true, so only check it before that.
+        let hijacked = false;
         const isResponseClosed = () =>
             aborted ||
-            res.sent ||
+            (!hijacked && hasReplied(res)) ||
             res.raw.destroyed ||
             res.raw.writableEnded ||
             rawObj?.res?.aborted ||
@@ -715,24 +932,33 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
             return Promise.race([next, abortedPromise]);
         };
 
-        const writeIfOpen = (op: () => void) => {
+        /**
+         * Backpressure: wait for 'drain' when write() returns false, so a fast generator and a
+         * slow client don't buffer without limit. Sync generators yield to the event loop between
+         * chunks so an infinite one cannot starve it.
+         */
+        const waitForDrain = () =>
+            new Promise<void>((resolve) => {
+                const finish = () => {
+                    res.raw.off?.('drain', finish);
+                    res.raw.off?.('close', finish);
+                    signal.removeEventListener('abort', finish);
+                    resolve();
+                };
+                res.raw.once?.('drain', finish);
+                res.raw.once?.('close', finish);
+                signal.addEventListener('abort', finish, { once: true });
+            });
+
+        const writeChunk = async (value: any) => {
             if (isResponseClosed()) return false;
-
-            try {
-                op();
-                return !isResponseClosed();
-            } catch (err) {
-                if (
-                    err?.message?.includes(
-                        'uWS.HttpResponse must not be accessed after uWS.HttpResponse.onAborted callback',
-                    )
-                ) {
-                    onAborted();
-                    return false;
-                }
-
-                throw err;
+            const ok = res.raw.write(formatSSE(value));
+            if (ok === false && !isResponseClosed()) {
+                await waitForDrain();
+            } else if (!isAsyncIterable) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
             }
+            return !isResponseClosed();
         };
 
         let firstChunk;
@@ -742,11 +968,14 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
         } catch (err) {
             // if occurs before the first yield
             cleanupListeners();
-            handleError(req, res, err);
+            // A generator that replied and then threw keeps its reply.
+            if (hasReplied(res)) logRouteError(req, err);
+            else await handleError(req, res, err);
             return;
         }
 
-        if (res.sent) {
+        // The generator may reply itself (res.send) instead of yielding.
+        if (hasReplied(res)) {
             cleanupListeners();
             return;
         }
@@ -754,14 +983,18 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
         if (firstChunk.done) {
             cleanupListeners();
 
-            if (firstChunk.value !== undefined && !isResponseClosed()) {
-                res.send(firstChunk.value);
+            if (!isResponseClosed()) {
+                // A generator that returns without yielding still ends the request: with its
+                // return value, or empty (204 unless the route set another status).
+                if (firstChunk.value !== undefined) res.send(firstChunk.value);
+                else if (res.statusCode !== 200) res.send();
+                else res.code(204).send();
             }
 
             return;
         }
 
-        writeIfOpen(() => {
+        if (!isResponseClosed()) {
             const headers: OutgoingHttpHeaders = {};
 
             for (const [key, value] of Object.entries(res.getHeaders())) {
@@ -773,14 +1006,15 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
             headers['Cache-Control'] = 'no-cache';
             headers.Connection = 'keep-alive';
 
+            // Fastify no longer owns this response.
+            res.hijack();
+            hijacked = true;
             res.raw.writeHead(200, headers);
             if (res.raw.flushHeaders) res.raw.flushHeaders();
-        });
+        }
 
         try {
-            writeIfOpen(() => {
-                res.raw.write(formatSSE(firstChunk.value));
-            });
+            await writeChunk(firstChunk.value);
 
             while (true) {
                 if (isResponseClosed()) break;
@@ -788,20 +1022,14 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
 
                 if (chunk.done || isResponseClosed()) break;
 
-                writeIfOpen(() => {
-                    res.raw.write(formatSSE(chunk.value));
-                });
+                await writeChunk(chunk.value);
             }
         } catch (err: any) {
             if (!aborted) {
-                error(
-                    'Error while streaming response for ' +
-                        route.method.toUpperCase() +
-                        ':' +
-                        route.url +
-                        ' - ' +
-                        err.message,
-                    'SSE',
+                logRouteError(
+                    req,
+                    err,
+                    `Error while streaming response for ${route.method.toUpperCase()}:${route.url}`,
                 );
             }
         } finally {
@@ -810,144 +1038,60 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
             if (isResponseClosed()) {
                 closeIterator();
             } else {
-                writeIfOpen(() => {
+                try {
                     res.raw.end();
-                });
+                } catch {}
             }
         }
     };
 
-    const finalizeResult = (req: FastifyRequest, res: FastifyReply, result: any) => {
-        if (res.sent) return;
+    const finalizeResult = async (req: FastifyRequest, res: FastifyReply, result: any) => {
+        if (hasReplied(res)) return;
 
-        const isIterable = result && typeof result[Symbol.iterator] === 'function';
-        const isAsyncIterable = result && typeof result[Symbol.asyncIterator] === 'function';
-
-        if (isIterable || isAsyncIterable) {
-            streamResult(req, res, result, isAsyncIterable).catch((err) => {
-                handleError(req, res, err);
-            });
+        if (isStreamable(result)) {
+            const isAsyncIterable = typeof result[Symbol.asyncIterator] === 'function';
+            await streamResult(req, res, result, isAsyncIterable);
             return;
         }
 
-        if (!res.sent && result !== undefined) {
+        if (result !== undefined) {
             res.send(result);
         }
     };
 
-    const executeRoute = handleIsAsync
-        ? async (req: FastifyRequest, res: FastifyReply) => {
-              try {
-                  const result = await routeFunc.handle(req, res);
-                  finalizeResult(req, res, result);
-              } catch (error) {
-                  handleError(req, res, error);
-              }
-          }
-        : (req: FastifyRequest, res: FastifyReply) => {
-              let result;
+    /** One path for sync and async handlers; never rejects. */
+    const executeRoute = async (req: FastifyRequest, res: FastifyReply) => {
+        trackReply(res);
+        let result: unknown;
+        try {
+            result = await routeFunc.handle(req, res);
+        } catch (err) {
+            // A handler that replied and then threw: the reply stands, only log the error.
+            if (hasReplied(res)) logRouteError(req, err);
+            else await handleError(req, res, err);
+            return;
+        }
 
-              try {
-                  result = routeFunc.handle(req, res);
-              } catch (error) {
-                  handleError(req, res, error);
-                  return;
-              }
-
-              if (result instanceof Promise) {
-                  result
-                      .then((resolved) => {
-                          finalizeResult(req, res, resolved);
-                      })
-                      .catch((error) => {
-                          handleError(req, res, error);
-                      });
-                  return;
-              }
-
-              finalizeResult(req, res, result);
-          };
-
-    const executeSimpleRoute = handleIsAsync
-        ? async (req: FastifyRequest, res: FastifyReply) => {
-              bindRequestSignal(req, res);
-
-              try {
-                  const result = await routeFunc.handle(req, res);
-                  finalizeResult(req, res, result);
-              } catch (error) {
-                  handleError(req, res, error);
-              }
-          }
-        : (req: FastifyRequest, res: FastifyReply) => {
-              bindRequestSignal(req, res);
-
-              let result;
-
-              try {
-                  result = routeFunc.handle(req, res);
-              } catch (error) {
-                  handleError(req, res, error);
-                  return;
-              }
-
-              if (result instanceof Promise) {
-                  result
-                      .then((resolved) => {
-                          finalizeResult(req, res, resolved);
-                      })
-                      .catch((error) => {
-                          handleError(req, res, error);
-                      });
-                  return;
-              }
-
-              finalizeResult(req, res, result);
-          };
+        try {
+            await finalizeResult(req, res, result);
+        } catch (err) {
+            await handleError(req, res, err);
+        }
+    };
 
     const isSimpleRoute = !hasHooks && !hasMatchers && !(hmrEnabled && isParametric);
 
     if (isSimpleRoute) {
-        return executeSimpleRoute;
+        return async function (req: FastifyRequest, res: FastifyReply) {
+            bindRequestSignal(req, res);
+            await executeRoute(req, res);
+            // As before: an async handler that resolves without replying gets Fastify's empty
+            // 200; a sync one may reply later from a callback, so Fastify keeps waiting.
+            return handleIsAsync && !hasReplied(res) ? undefined : res;
+        };
     }
 
-    const runHooks = (req: FastifyRequest, res: FastifyReply) => {
-        let hookIndex = 0;
-
-        const runNextHook = (hookErr?: unknown) => {
-            if (hookErr) {
-                handleError(req, res, hookErr);
-                return;
-            }
-
-            if (res.sent) return;
-
-            if (hookIndex >= hooks.length) {
-                executeRoute(req, res);
-                return;
-            }
-
-            const hookFun = hooks[hookIndex++];
-            const hookInstance = typeof hookFun === 'function' ? new (hookFun as any)() : hookFun;
-
-            let doneCalled = false;
-            const done = (doneErr?: unknown) => {
-                if (doneCalled) return;
-                doneCalled = true;
-                runNextHook(doneErr);
-            };
-
-            try {
-                hookInstance.handle(req, res, done);
-            } catch (err) {
-                done(err);
-            }
-        };
-
-        runNextHook();
-    };
-
-    return function (req: FastifyRequest, res: FastifyReply) {
+    return async function (req: FastifyRequest, res: FastifyReply) {
         bindRequestSignal(req, res);
 
         if (hmrEnabled && isParametric) {
@@ -960,16 +1104,32 @@ function inner(oweb: Oweb, route: GeneratedRoute) {
             }
         }
 
-        if (!checkMatchers(req)) {
+        let matched: boolean;
+        try {
+            matched = await checkMatchers(req);
+        } catch (err) {
+            await handleError(req, res, err);
+            return res;
+        }
+
+        if (!matched) {
             return send404(req, res);
         }
 
-        if (!hasHooks) {
-            executeRoute(req, res);
-            return;
+        let proceed: boolean;
+        try {
+            proceed = await runHookChain(hooks, req, res);
+        } catch (err) {
+            await handleError(req, res, err);
+            return res;
         }
 
-        runHooks(req, res);
+        if (proceed) {
+            await executeRoute(req, res);
+        }
+
+        // Routes with hooks or matchers always waited for a reply (it may come from a callback).
+        return res;
     };
 }
 
@@ -991,14 +1151,33 @@ function runTemporaryRoute(
 
     if (!vals) return send404(req, res);
 
-    for (const [routePath, handler] of Object.entries(vals)) {
-        const matched = match(routePath)(requestPath);
+    // Most specific first, like Fastify: static paths, then params, then catch-alls.
+    const specificity = (p: string) => (p.includes('*') ? 2 : p.includes(':') ? 1 : 0);
+    const ordered = Object.entries(vals).sort(
+        ([a], [b]) => specificity(a) - specificity(b) || b.length - a.length,
+    );
+
+    for (const [routePath, handler] of ordered) {
+        // Fastify's catch-all `*` is `*wildcard` in path-to-regexp; one bad pattern must not
+        // break every other request.
+        let matched: ReturnType<ReturnType<typeof match>>;
+        try {
+            matched = match(routePath.replace(/\*$/, '*wildcard'))(requestPath);
+        } catch (err) {
+            warn(`HMR could not match ${routePath}: ${(err as Error).message}`, 'HMR');
+            continue;
+        }
 
         if (!matched) continue;
 
+        const { wildcard, ...params } = matched.params as Record<string, unknown>;
+        if (wildcard !== undefined) {
+            params['*'] = Array.isArray(wildcard) ? wildcard.join('/') : wildcard;
+        }
+
         (req as any).params = {
             ...(req.params ?? {}),
-            ...matched.params,
+            ...params,
         };
         return handler(req, res);
     }
@@ -1034,7 +1213,26 @@ function assignSpecificRoute(oweb: Oweb, route: GeneratedRoute) {
                 const proxy = createWebSocketProxy(oweb, route.url);
                 oweb.ws(route.url, proxy, route.fileInfo.hooks);
             } else {
-                oweb.get(route.url, { websocket: true }, (arg1: any, arg2: any) => {
+                // Run the folder hooks on the HTTP upgrade request, before the handshake, with
+                // the real reply: a hook can answer 401, and no message arrives before the
+                // listeners are attached.
+                const wsHooks = route.fileInfo.hooks || [];
+                const wsOptions: Record<string, unknown> = { websocket: true };
+                if (wsHooks.length) {
+                    wsOptions.preValidation = async (req: FastifyRequest, reply: FastifyReply) => {
+                        let proceed: boolean;
+                        try {
+                            proceed = await runHookChain(wsHooks, req, reply);
+                        } catch (err) {
+                            await replyWithError(oweb, req, reply, err);
+                            return reply;
+                        }
+                        // false means a hook replied (possibly still in flight): no upgrade.
+                        return proceed ? undefined : reply;
+                    };
+                }
+
+                oweb.get(route.url, wsOptions, (arg1: any, arg2: any) => {
                     (async () => {
                         let socket: any;
                         let req: any;
@@ -1070,66 +1268,46 @@ function assignSpecificRoute(oweb: Oweb, route: GeneratedRoute) {
                             error(`${route.url}: ${err.message}`, 'WS');
                         });
 
-                        const hooks = route.fileInfo.hooks || [];
-                        try {
-                            for (const HookClass of hooks) {
-                                await new Promise<void>((resolve, reject) => {
-                                    const hookInstance =
-                                        typeof HookClass === 'function'
-                                            ? new (HookClass as any)()
-                                            : HookClass;
-
-                                    hookInstance.handle(
-                                        req,
-                                        {
-                                            status: (c) => ({
-                                                send: (m) => {
-                                                    socket.close(c, m);
-                                                    reject('closed');
-                                                },
-                                            }),
-                                            header: () => {},
-                                            send: (m) => {
-                                                socket.close(1000, m);
-                                                reject('closed');
-                                            },
-                                        },
-                                        (err) => {
-                                            if (err) reject(err);
-                                            else resolve();
-                                        },
-                                    );
-                                });
-                            }
-                        } catch (e) {
-                            if (e !== 'closed') {
-                                error(`WebSocket Hook Error: ${e}`, 'WS');
-                                socket.close(1011);
-                            }
-                            return;
-                        }
-
                         const getHandler = () => state.websocketRoutes[route.url];
+
+                        // A handler that throws or rejects closes the socket (1011) instead of
+                        // becoming an unhandled rejection.
+                        const safe = (name: string, fn: () => unknown) => {
+                            try {
+                                Promise.resolve(fn()).catch((err) => {
+                                    error(`${route.url} ${name}: ${err?.message ?? err}`, 'WS');
+                                    try {
+                                        socket.close(1011);
+                                    } catch {}
+                                });
+                            } catch (err: any) {
+                                error(`${route.url} ${name}: ${err?.message ?? err}`, 'WS');
+                                try {
+                                    socket.close(1011);
+                                } catch {}
+                            }
+                        };
 
                         socket.on('message', (message: any, isBinary: boolean) => {
                             const h = getHandler();
-                            if (h?.message) h.message(adapter, message, isBinary);
+                            if (h?.message)
+                                safe('message', () => h.message(adapter, message, isBinary));
                         });
 
                         socket.on('close', (code: number, reason: Buffer) => {
                             const h = getHandler();
                             adapter.cleanup();
-                            if (h?.close) h.close(adapter, code, reason);
+                            if (h?.close) safe('close', () => h.close(adapter, code, reason));
                         });
 
                         socket.on('ping', (data: any) => {
                             const h = getHandler();
-                            if (h?.ping) h.ping(adapter, data);
+                            if (h?.ping) safe('ping', () => h.ping(adapter, data));
                         });
 
                         socket.on('pong', (data: any) => {
                             const h = getHandler();
-                            if (h?.pong) h.pong(adapter, data);
+                            if (h?.pong) safe('pong', () => h.pong(adapter, data));
                         });
 
                         const handler = getHandler();
@@ -1152,7 +1330,7 @@ function assignSpecificRoute(oweb: Oweb, route: GeneratedRoute) {
     }
 
     const routeFunc = new route.fn();
-    const routeHandler = inner(oweb, route);
+    const routeHandler = inner(oweb, route, routeFunc);
 
     if (!routeHandler) return;
 
@@ -1181,8 +1359,8 @@ function assignSpecificRoute(oweb: Oweb, route: GeneratedRoute) {
 }
 
 async function loadMatchers(directoryPath: string, state: RuntimeState) {
-    const files = readdirSync(directoryPath).filter((f) =>
-        ['.js', '.ts'].includes(path.extname(f)),
+    const files = readdirSync(directoryPath).filter(
+        (f) => ['.js', '.ts'].includes(path.extname(f)) && !f.endsWith('.d.ts'),
     );
 
     for (const file of files) {
@@ -1193,6 +1371,11 @@ async function loadMatchers(directoryPath: string, state: RuntimeState) {
         const packageURL = pathToFileURL(path.resolve(filePath)).href;
 
         const def = await import(packageURL);
+
+        // A matcher file without a default function is a startup error.
+        if (typeof def.default !== 'function') {
+            throw new Error(`Matcher ${filePath} must export a default function.`);
+        }
 
         state.matcherOverrides[removeExtension(fileName)] = def.default;
     }
@@ -1211,15 +1394,21 @@ export const assignRoutes = async (oweb: Oweb, directory: string, matchersDirect
 
     state.routesCache = routes;
 
-    const loaderSession = await createHMRModuleLoaderSession();
-    try {
-        await Promise.all(
-            routes.map((route) => refreshRouteDependencies(oweb, state, route, undefined, loaderSession)),
-        );
-    } finally {
-        await disposeHMRModuleLoaderSession(loaderSession);
+    // The dependency scan (Babel parse of every route, a temp dir in cwd) is only needed for HMR.
+    // Skipping it otherwise keeps startup working on read-only file systems.
+    if (oweb._internalKV.get('hmr')) {
+        const loaderSession = await createHMRModuleLoaderSession();
+        try {
+            await Promise.all(
+                routes.map((route) =>
+                    refreshRouteDependencies(oweb, state, route, undefined, loaderSession),
+                ),
+            );
+        } finally {
+            await disposeHMRModuleLoaderSession(loaderSession);
+        }
+        watchRouteDependencies(oweb);
     }
-    watchRouteDependencies(oweb);
 
     function fallbackHandle(req: FastifyRequest, res: FastifyReply) {
         return runTemporaryRoute(state, req, res);
