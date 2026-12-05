@@ -16,9 +16,10 @@ import {
 } from '../utils/assignRoutes';
 import { watchDirectory } from '../utils/watcher';
 import { generateEnvTypes, watchEnvTypes } from '../utils/envTypes';
-import { info, success, warn } from '../utils/logger';
+import { info, logRouteError, success, warn } from '../utils/logger';
 
 import websocketPlugin from '@fastify/websocket';
+import { toErrorResponse } from '../utils/errorResponse';
 
 const HMR_WATCHERS_KEY = 'hmr:watchers';
 
@@ -68,12 +69,16 @@ export class Oweb extends _FastifyInstance {
         this._options.uWebSocketsEnabled ??= false;
         this._options.poweredByHeader ??= true;
         this._options.autoPreflight ??= false;
+        // Logs 5xx errors and hides their message from the client; keeps 4xx status codes
+        // (e.g. errors created with @fastify/sensible's httpErrors).
         this._options.OWEB_INTERNAL_ERROR_HANDLER ??= (
-            _: FastifyRequest,
+            req: FastifyRequest,
             res: FastifyReply,
             err: Error,
         ) => {
-            return res.status(500).send({ error: err.message });
+            const { statusCode, body } = toErrorResponse(err);
+            if (statusCode >= 500) logRouteError(req, err);
+            return res.status(statusCode).send(body);
         };
     }
 
@@ -108,10 +113,13 @@ export class Oweb extends _FastifyInstance {
      * Returns a fastify instance with the Oweb prototype methods
      */
     public async setup(): Promise<Oweb> {
-        try {
-            await generateEnvTypes();
-        } catch (error) {
-            warn(`Failed to generate environment typings: ${(error as Error).message}`, 'Env');
+        // Typings are a development aid; don't write files into the working directory in production.
+        if (process.env.NODE_ENV !== 'production') {
+            try {
+                await generateEnvTypes();
+            } catch (error) {
+                warn(`Failed to generate environment typings: ${(error as Error).message}`, 'Env');
+            }
         }
 
         if (this._options.uWebSocketsEnabled) {
@@ -245,7 +253,15 @@ export class Oweb extends _FastifyInstance {
         this.directory = directory;
         this.matchersDirectory = matchersDirectory;
 
-        if (hmr?.enabled) {
+        // HMR never runs in production: besides the watcher, it registers catch-all routes and
+        // routes parametric requests through the HMR dispatcher.
+        const hmrAllowed = process.env.NODE_ENV !== 'production';
+
+        if (hmr?.enabled && !hmrAllowed) {
+            warn('HMR was requested but NODE_ENV is production; HMR stays disabled.', 'HMR');
+        }
+
+        if (hmr?.enabled && hmrAllowed) {
             this.hmrDirectory = hmr.directory;
             this.hmrMatchersDirectory = hmr.matchersDirectory;
             this._internalKV.set('hmr', true);
@@ -254,10 +270,11 @@ export class Oweb extends _FastifyInstance {
         } else {
             this._internalKV.set('hmr', false);
             void this.closeHMRWatchers();
-            warn(
-                'Hot Module Replacement is disabled. Use "await app.loadRoutes({ hmr: { enabled: true, directory: path } })" to enable it.',
-                'HMR',
-            );
+            if (!hmr?.enabled)
+                warn(
+                    'Hot Module Replacement is disabled. Use "await app.loadRoutes({ hmr: { enabled: true, directory: path } })" to enable it.',
+                    'HMR',
+                );
         }
 
         return assignRoutes(this, directory, matchersDirectory);
@@ -278,7 +295,9 @@ export class Oweb extends _FastifyInstance {
         watchers.push(envWatcher);
 
         const routeWatcher = watchDirectory(this.hmrDirectory, true, (op, path, content) => {
-            applyRouteHMR(this, op, this.hmrDirectory, this.directory, path, content);
+            applyRouteHMR(this, op, this.hmrDirectory, this.directory, path, content).catch((e) =>
+                warn(`HMR could not apply ${path}: ${e.message}`, 'HMR'),
+            );
         });
         setRouteHMRWatcher(this, routeWatcher);
         watchers.push(routeWatcher);
@@ -295,7 +314,7 @@ export class Oweb extends _FastifyInstance {
                         this.matchersDirectory,
                         path,
                         content,
-                    );
+                    ).catch((e) => warn(`HMR could not apply ${path}: ${e.message}`, 'HMR'));
                 },
             );
 

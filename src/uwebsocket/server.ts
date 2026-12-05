@@ -4,6 +4,8 @@ const REQUEST_EVENT = 'request';
 import HttpRequest from './request';
 import HttpResponse from './response';
 import http from 'node:http';
+import { toErrorResponse } from '../utils/errorResponse';
+import { logRouteError } from '../utils/logger';
 
 export default async function ({
     cert_file_name,
@@ -288,38 +290,63 @@ export default async function ({
                             this.statusCode = code;
                             return this;
                         },
+                        code(code) {
+                            return this.status(code);
+                        },
                         send(payload) {
                             if (aborted || this.finished) return;
                             this.finished = true;
 
                             const message = http.STATUS_CODES[this.statusCode] || 'Response';
-                            res.writeStatus(`${this.statusCode} ${message}`);
-
-                            for (const [k, v] of Object.entries(this._headers)) {
-                                res.writeHeader(k, String(v));
-                            }
-                            res.end(
-                                typeof payload === 'object'
+                            // Same body rules as Fastify: nothing for undefined/null, JSON for
+                            // objects, text otherwise.
+                            let body: string | Buffer = '';
+                            if (payload !== undefined && payload !== null) {
+                                const isJson =
+                                    typeof payload === 'object' && !Buffer.isBuffer(payload);
+                                body = isJson
                                     ? JSON.stringify(payload)
-                                    : String(payload),
-                            );
+                                    : Buffer.isBuffer(payload)
+                                      ? payload
+                                      : String(payload);
+                                if (!this._headers['content-type']) {
+                                    this._headers['content-type'] = isJson
+                                        ? 'application/json; charset=utf-8'
+                                        : Buffer.isBuffer(payload)
+                                          ? 'application/octet-stream'
+                                          : 'text/plain; charset=utf-8';
+                                }
+                            }
+                            // Hooks may reply after an await; uWS needs async writes corked.
+                            res.cork(() => {
+                                res.writeStatus(`${this.statusCode} ${message}`);
+
+                                for (const [k, v] of Object.entries(this._headers)) {
+                                    // One header line per value (e.g. several Set-Cookie).
+                                    for (const value of Array.isArray(v) ? v : [v]) {
+                                        res.writeHeader(k, String(value));
+                                    }
+                                }
+                                res.end(body);
+                            });
                             return this;
                         },
                     };
                     const sendUpgradeError = (hookError: any) => {
+                        // Same answer as the default internal error handler: 4xx keeps its status
+                        // and message, anything else gets a generic 5xx body.
+                        const { statusCode, body } = toErrorResponse(hookError);
+                        if (statusCode >= 500 || aborted || resWrapper.finished) {
+                            logRouteError(undefined, hookError, 'WebSocket hook error');
+                        }
                         if (aborted || resWrapper.finished) return;
 
-                        const normalizedError =
-                            hookError instanceof Error ? hookError : new Error(String(hookError));
-
-                        console.error('WebSocket Hook Error:', normalizedError);
-                        res.writeStatus('500 Internal Server Error');
-                        res.end(
-                            JSON.stringify({
-                                error: 'Internal Server Error',
-                                message: normalizedError.message,
-                            }),
-                        );
+                        resWrapper.finished = true;
+                        res.cork(() => {
+                            res.writeStatus(`${statusCode} ${body.error}`);
+                            res.writeHeader('content-type', 'application/json; charset=utf-8');
+                            res.end(JSON.stringify(body));
+                        });
                     };
 
                     const finishUpgrade = () => {
@@ -330,7 +357,15 @@ export default async function ({
                             query: query,
                         };
 
-                        res.upgrade({ req: reqData }, secKey, secProtocol, secExtensions, context);
+                        res.cork(() => {
+                            res.upgrade(
+                                { req: reqData },
+                                secKey,
+                                secProtocol,
+                                secExtensions,
+                                context,
+                            );
+                        });
                     };
 
                     let hookIndex = 0;
@@ -354,15 +389,39 @@ export default async function ({
 
                         let doneCalled = false;
                         const done = (doneError?: any) => {
-                            if (doneCalled) return;
+                            if (doneCalled) {
+                                // A rejection after done() must not vanish.
+                                if (doneError) {
+                                    logRouteError(
+                                        undefined,
+                                        doneError,
+                                        'WebSocket hook failed after done()',
+                                    );
+                                }
+                                return;
+                            }
                             doneCalled = true;
                             runNextHook(doneError);
                         };
 
+                        let result: any;
                         try {
-                            hookInstance.handle(reqWrapper, resWrapper, done);
+                            result = hookInstance.handle(reqWrapper, resWrapper, done);
                         } catch (err) {
                             done(err);
+                            return;
+                        }
+
+                        // Await async hooks: a rejection answers 500 instead of becoming an
+                        // unhandled rejection, and a hook that replied without done() ends here.
+                        if (result && typeof result.then === 'function') {
+                            result.then(
+                                () => {
+                                    if (resWrapper.finished) done();
+                                },
+                                (err: unknown) =>
+                                    done(err ?? new Error('Hook rejected with a falsy value')),
+                            );
                         }
                     };
 
@@ -395,6 +454,3 @@ export default async function ({
 
     return initUServer;
 }
-
-
-

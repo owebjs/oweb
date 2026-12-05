@@ -202,6 +202,8 @@ matchers/
   integer.js
 ```
 
+Route files are `.js` and `.ts` files (not `.d.ts`). Other modules in the tree, such as a `helpers/config.mjs` imported by a route, are not routes. `index.js` maps to its folder; `indexer.js` maps to `/indexer`.
+
 Now let's go through each convention in isolation.
 
 ## Routing Conventions
@@ -282,7 +284,12 @@ await app.loadRoutes({
 });
 ```
 
-If the matcher returns `false`, the route is treated as not matched.
+If the matcher returns a falsy value, the route is treated as not matched. Matchers apply to HTTP routes; WebSocket routes ignore them.
+
+- Every matcher in the path is checked, including several in one segment (`[a=integer]-[b=integer]`)
+- A matcher may be `async`; its result is awaited
+- A matcher name is the matcher's file name without its extension, so `[id=is-even]` uses `matchers/is-even.js`
+- A route that names an unknown matcher, or a matcher file without a default exported function, fails at startup (with HMR enabled, an unknown matcher only makes the route not match, so matchers can be added while the server runs)
 
 ## Hooks (Directory Middleware)
 
@@ -304,10 +311,13 @@ export default class RootHook extends Hook {
 
 Key behavior:
 
-- Hooks apply to the current directory and child directories
-- Nested folders can add more hooks
+- Hooks apply to the current directory and child directories, including `_`-prefixed files
+- Nested folders can add more hooks; they run outermost first
 - Hooks run before the route handler
-- Scoped folders using parentheses (like `(admin)`) creates a hook boundary
+- `handle` may be `async`: a rejected promise or a thrown error goes to the error handler and the route does not run
+- If a hook sends a reply, the route does not run
+- A hook file that throws while loading, or has no default export, fails startup instead of being skipped
+- Scoped folders using parentheses (like `(admin)`) create a hook boundary
 
 ### Scoped hook groups
 
@@ -327,11 +337,15 @@ routes/
       [id].js
 ```
 
-For `routes/(admin)/users/[id].js`, Oweb uses hooks inside that scoped chain and stops climbing above the `(admin)` boundary.
+For `routes/(admin)/users/[id].js`, Oweb uses hooks inside that scoped chain and stops climbing above the `(admin)` boundary. Oweb logs a warning at startup for each parent hook a boundary leaves out, so a dropped auth hook is visible.
 
 ## Error Handling
 
 You can handle errors globally, or per route when you need custom behavior.
+
+By default, Oweb logs 5xx errors (through `req.log`, or the console when Fastify's logger is off) and answers with a generic body such as `{ statusCode: 503, error: 'Service Unavailable', message: 'Service Unavailable' }`, so error messages never reach the client. Errors with a 4xx `statusCode` (or `status`) keep their status and message.
+
+Error handlers may be `async`. If a route's `handleError` throws or rejects, that error goes to the internal error handler; if that also throws or rejects before anyone replied, Oweb answers with a plain 500. An error handler may also reply later from a callback.
 
 ### Global internal error handler
 
@@ -367,7 +381,7 @@ Use route-level handling when you want endpoint-specific status codes or payload
 
 ## SSE (Server-Sent Events)
 
-If a route returns an iterable or async iterable, Oweb streams it as SSE.
+If a route returns an iterable or async iterable (for example a generator), Oweb streams it as SSE. Arrays, strings, Buffers, typed arrays, `Map`, `Set` and streams are sent as normal responses. A generator may also reply with `res.send()` instead of yielding; one that returns without yielding or replying answers 204.
 
 ```js
 import { setTimeout as delay } from 'node:timers/promises';
@@ -389,6 +403,8 @@ export default class SseRoute extends Route {
 
 `req.signal` is aborted when the client connection closes, so long-running SSE routes
 can stop loops and cancel abortable work cleanly.
+
+Multi-line string payloads are sent as one `data:` line per line, so a yielded value cannot start a new event. In the Fastify runtime, writes wait for the socket to drain.
 
 This is useful for live feeds, progress updates, and long-running operations.
 
@@ -417,6 +433,8 @@ Works in both runtime modes:
 - Fastify WebSocket adapter (default)
 - Native `uWebSockets.js` mode
 
+Folder hooks run on the HTTP upgrade request, before the handshake: a hook that replies (for example with 401) stops the upgrade, and a hook that throws or rejects gets the same answer as an HTTP route error (in the uWebSockets runtime always the default answer: `setInternalErrorHandler` is not used there). If a WebSocket handler throws or rejects, the error is logged and the socket is closed with code `1011`.
+
 ## HMR (Hot Module Replacement)
 
 Enable HMR while loading routes:
@@ -435,7 +453,7 @@ await app.loadRoutes({
 
 Notes:
 
-- HMR is disabled in `NODE_ENV=production`
+- HMR is disabled in `NODE_ENV=production`, even when `hmr.enabled` is set
 - Route hook files (`_hooks.js` / `_hooks.ts`) are not hot-reloaded
 - For hook changes, restart the server
 
@@ -456,6 +474,12 @@ await app.register(multipart, {
 ## Built-in Plugin: Chunk Upload
 
 Oweb exposes `ChunkUpload` from `owebjs/plugins` for chunked upload workflows.
+
+- Chunks must arrive in order, starting at 1; `currentChunk` and `totalChunks` must be positive integers and `totalChunks` at most `maxChunks` (default 10000)
+- `maxFileSize` is checked on every chunk, not only at the end
+- `fileName` must be a plain name that is valid on Windows too: path separators, `..`, control characters, `<>:"|?*`, a trailing dot or space, reserved device names (`CON`, `NUL`, `COM1` …) and the upload's own temporary suffixes (`.tmp`, `.tmp.meta`) give `INVALID_FILE_NAME`
+- Chunks of the same file are handled one at a time within the process
+- An existing file is never overwritten: `FILE_EXISTS`
 
 ```js
 import { Route } from 'owebjs';
@@ -496,7 +520,7 @@ export default class ChunkUploadRoute extends Route {
 
 Oweb supports `.ts` route files and exports framework typings. You can keep the same file conventions and class model in TypeScript projects.
 
-When your app starts, Oweb reads `.env` from the project root and generates `oweb-env.d.ts` with `process.env` autocomplete for the keys it finds. If HMR is enabled, Oweb also watches `.env` and regenerates those typings when it changes.
+When your app starts outside `NODE_ENV=production`, Oweb reads `.env` from the project root and generates `oweb-env.d.ts` with `process.env` autocomplete for the keys it finds. If HMR is enabled, Oweb also watches `.env` and regenerates those typings when it changes.
 
 ## License
 
